@@ -591,8 +591,14 @@ defmodule Bumblebee do
       memory-maps the file for zero-copy loading
 
     * `:log_params_diff` - whether to log missing, mismatched and unused
-      parameters. By default diff is logged only if some parameters
-      cannot be loaded
+      parameters. Missing and mismatched parameters are logged as
+      warnings, unused parameters as debug. By default diff is logged
+      only if some parameters cannot be loaded
+
+    * `:strict` - when `true`, raises if any parameter is missing from
+      the checkpoint or has a mismatched shape, instead of initializing
+      it randomly. Unused checkpoint parameters never cause an error.
+      Defaults to `false`
 
     * `:backend` - the backend to allocate the tensors on. It is either
       an atom or a tuple in the shape `{backend, options}`
@@ -641,6 +647,7 @@ defmodule Bumblebee do
         :params_filename,
         :safetensors_reader,
         :log_params_diff,
+        :strict,
         :backend,
         :type
       ])
@@ -689,7 +696,7 @@ defmodule Bumblebee do
         [
           params_mapping: params_mapping,
           loader_fun: loader_fun
-        ] ++ Keyword.take(opts, [:backend, :log_params_diff])
+        ] ++ Keyword.take(opts, [:backend, :log_params_diff, :strict])
 
       params = Bumblebee.Conversion.PyTorchParams.load_params!(model, input_template, paths, opts)
       {:ok, params}

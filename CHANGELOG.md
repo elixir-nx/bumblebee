@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+* Added `:strict` option to `Bumblebee.load_model/2`, which raises if any parameter is missing from the checkpoint or has a mismatched shape
+
+### Changed
+
+* Missing and mismatched parameters in `Bumblebee.load_model/2` are now logged as warnings instead of debug messages
+
 ## [v0.8.0](https://github.com/elixir-nx/bumblebee/tree/v0.8.0) (2026-09-22)
 
 ### Changed

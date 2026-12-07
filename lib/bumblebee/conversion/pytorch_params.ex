@@ -14,8 +14,14 @@ defmodule Bumblebee.Conversion.PyTorchParams do
   ## Options
 
     * `:log_params_diff` - whether to log missing, mismatched and unused
-      parameters. By default diff is logged only if some parameters
-      cannot be loaded
+      parameters. Missing and mismatched parameters are logged as
+      warnings, unused parameters as debug. By default diff is logged
+      only if some parameters cannot be loaded
+
+    * `:strict` - when `true`, raises if any parameter is missing from
+      the checkpoint or has a mismatched shape, instead of initializing
+      it randomly. Unused checkpoint parameters never cause an error.
+      Defaults to `false`
 
     * `:backend` - the backend to allocate the tensors on. It is either
       an atom or a tuple in the shape `{backend, options}`
@@ -36,6 +42,7 @@ defmodule Bumblebee.Conversion.PyTorchParams do
       |> Keyword.validate!([
         :log_params_diff,
         :backend,
+        strict: false,
         params_mapping: %{},
         loader_fun: &Bumblebee.Conversion.PyTorchLoader.load!/1
       ])
@@ -62,6 +69,10 @@ defmodule Bumblebee.Conversion.PyTorchParams do
       model_state = %{model_state | data: params}
 
       params_complete? = diff.missing == [] and diff.mismatched == []
+
+      if opts[:strict] and not params_complete? do
+        raise ArgumentError, strict_error_message(diff)
+      end
 
       model_state =
         if params_complete? do
@@ -345,10 +356,9 @@ defmodule Bumblebee.Conversion.PyTorchParams do
 
   defp log_params_diff(%{missing: missing, mismatched: mismatched, unused_keys: unused_keys}) do
     if missing != [] do
-      missing_keys =
-        Enum.map(missing, fn {layer_name, param} -> layer_name <> "." <> param.name end)
-
-      Logger.debug("the following parameters were missing:\n\n#{format_list(missing_keys)}\n")
+      Logger.warning(
+        "the following parameters were missing:\n\n#{format_list(missing_keys(missing))}\n"
+      )
     end
 
     if unused_keys != [] do
@@ -358,15 +368,42 @@ defmodule Bumblebee.Conversion.PyTorchParams do
     end
 
     if mismatched != [] do
-      mismatched_keys =
-        Enum.map(mismatched, fn {layer_name, param, expected_shape, actual_shape} ->
-          "#{layer_name}.#{param.name} (expected #{inspect(expected_shape)}, got: #{inspect(actual_shape)})"
-        end)
-
-      Logger.debug(
-        "the following parameters were ignored, because of non-matching shape:\n\n#{format_list(mismatched_keys)}\n"
+      Logger.warning(
+        "the following parameters were ignored, because of non-matching shape:\n\n#{format_list(mismatched_keys(mismatched))}\n"
       )
     end
+
+    if missing != [] or mismatched != [] do
+      Logger.warning(
+        "the parameters above were initialized randomly. This is expected when" <>
+          " fine-tuning a model with a new head, otherwise the model output is likely" <>
+          " wrong. Pass `strict: true` to raise instead"
+      )
+    end
+  end
+
+  defp strict_error_message(%{missing: missing, mismatched: mismatched}) do
+    sections =
+      [
+        missing != [] &&
+          "Missing parameters:\n\n#{format_list(missing_keys(missing))}",
+        mismatched != [] &&
+          "Parameters with non-matching shape:\n\n#{format_list(mismatched_keys(mismatched))}"
+      ]
+      |> Enum.filter(& &1)
+      |> Enum.join("\n\n")
+
+    "could not load all parameters from the checkpoint (strict: true).\n\n" <> sections
+  end
+
+  defp missing_keys(missing) do
+    Enum.map(missing, fn {layer_name, param} -> layer_name <> "." <> param.name end)
+  end
+
+  defp mismatched_keys(mismatched) do
+    Enum.map(mismatched, fn {layer_name, param, expected_shape, actual_shape} ->
+      "#{layer_name}.#{param.name} (expected #{inspect(expected_shape)}, got: #{inspect(actual_shape)})"
+    end)
   end
 
   defp format_list(items), do: Enum.map_join(items, "\n", &("  * " <> &1))
