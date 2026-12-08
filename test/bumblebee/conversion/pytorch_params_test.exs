@@ -83,6 +83,91 @@ defmodule Bumblebee.Conversion.PyTorchParamsTest do
              """
     end
 
+    test "logs missing and mismatched parameters at warning level" do
+      model = full_model()
+      path = Path.join(@dir, "state_dict_full.zip.pt")
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+          PyTorchParams.load_params!(model, input_template(), path,
+            params_mapping: params_mapping()
+          )
+        end)
+
+      assert log =~ "classifier.output.kernel"
+      assert log =~ "classifier.intermediate.kernel (expected {18, 2}, got: {1, 1})"
+      refute log =~ "extra.weight"
+    end
+
+    test "raises on missing and mismatched parameters when strict" do
+      model = full_model()
+      path = Path.join(@dir, "state_dict_full.zip.pt")
+
+      error =
+        assert_raise ArgumentError, fn ->
+          PyTorchParams.load_params!(model, input_template(), path,
+            params_mapping: params_mapping(),
+            strict: true
+          )
+        end
+
+      assert error.message =~ "could not load all parameters from the checkpoint"
+      assert error.message =~ "classifier.output.kernel"
+      assert error.message =~ "classifier.output.bias"
+      assert error.message =~ "classifier.intermediate.kernel (expected {18, 2}, got: {1, 1})"
+      assert error.message =~ "classifier.intermediate.bias (expected {2}, got: {1})"
+      refute error.message =~ "extra.weight"
+    end
+
+    test "does not raise on unused parameters when strict" do
+      model = base_model()
+      path = Path.join(@dir, "state_dict_full.zip.pt")
+
+      assert %Axon.ModelState{data: params} =
+               PyTorchParams.load_params!(model, input_template(), path,
+                 params_mapping: params_mapping(),
+                 strict: true
+               )
+
+      assert_equal(params["conv"]["kernel"], Nx.broadcast(1.0, {2, 2, 3, 2}))
+    end
+
+    test "does not raise on a complete load when strict" do
+      model = base_model()
+      path = Path.join(@dir, "state_dict_base.zip.pt")
+
+      assert %Axon.ModelState{data: params} =
+               PyTorchParams.load_params!(model, input_template(), path,
+                 params_mapping: params_mapping(),
+                 strict: true
+               )
+
+      assert_equal(params["conv"]["kernel"], Nx.broadcast(1.0, {2, 2, 3, 2}))
+    end
+
+    test "log_params_diff: false hides the warning, strict still raises" do
+      model = full_model()
+      path = Path.join(@dir, "state_dict_full.zip.pt")
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          PyTorchParams.load_params!(model, input_template(), path,
+            params_mapping: params_mapping(),
+            log_params_diff: false
+          )
+        end)
+
+      refute log =~ "parameters"
+
+      assert_raise ArgumentError, ~r/could not load all parameters/, fn ->
+        PyTorchParams.load_params!(model, input_template(), path,
+          params_mapping: params_mapping(),
+          log_params_diff: false,
+          strict: true
+        )
+      end
+    end
+
     test "loads parameters without prefix into a specialised model" do
       model = base_model()
       path = Path.join(@dir, "state_dict_full.zip.pt")
