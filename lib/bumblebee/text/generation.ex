@@ -111,6 +111,9 @@ defmodule Bumblebee.Text.Generation do
     * `:length` - the current length of the generated sequence. Once
       the sequence is finished, the length does not increase
 
+    * `:log_prob`, `:top_token_ids`, `:top_log_probs` - the values for
+      the token, only present with the corresponding options below
+
   Each of the attributes is a tensor with a leading batch dimension.
 
   When streaming you may not care about the output result, in which
@@ -128,6 +131,16 @@ defmodule Bumblebee.Text.Generation do
       not need to be transferred unnecessarily after the computation.
       Defaults to `false`
 
+    * `:output_log_probs` - when set, the output includes `:log_prob`
+      with the log probability of each generated token, computed from
+      either the model logits (`:raw`) or the logits after applying
+      all processors (`:processed`). Entries past `:length` are
+      unspecified
+
+    * `:top_log_probs` - the number of most likely tokens to include
+      for each generated token, as `:top_token_ids` and `:top_log_probs`.
+      Only applies with `:output_log_probs`
+
   """
   @spec build_generate(
           Axon.t(),
@@ -136,9 +149,26 @@ defmodule Bumblebee.Text.Generation do
           keyword()
         ) ::
           (params :: map(), inputs :: map() ->
-             %{token_ids: Nx.Tensor.t(), length: Nx.Tensor.t()} | (ignored :: Nx.Tensor.t()))
+             %{
+               :token_ids => Nx.Tensor.t(),
+               :length => Nx.Tensor.t(),
+               optional(:log_prob | :top_token_ids | :top_log_probs) => Nx.Tensor.t()
+             }
+             | (ignored :: Nx.Tensor.t()))
   def build_generate(model, spec, config, opts \\ []) do
-    opts = Keyword.validate!(opts, logits_processors: [], ignore_output: false)
+    opts =
+      Keyword.validate!(opts, [
+        :output_log_probs,
+        :top_log_probs,
+        logits_processors: [],
+        ignore_output: false
+      ])
+
+    if opts[:output_log_probs] not in [nil, :raw, :processed] do
+      raise ArgumentError,
+            "expected :output_log_probs to be either of :raw, :processed or nil," <>
+              " got: #{inspect(opts[:output_log_probs])}"
+    end
 
     decoder_start_token_id = config.decoder_start_token_id || config.bos_token_id
     eos_token_id = config.eos_token_id
@@ -188,7 +218,9 @@ defmodule Bumblebee.Text.Generation do
       pad_token_id: pad_token_id,
       eos_token_id: eos_token_id,
       strategy: config.strategy,
-      ignore_output: opts[:ignore_output]
+      ignore_output: opts[:ignore_output],
+      output_log_probs: opts[:output_log_probs],
+      top_log_probs: opts[:top_log_probs]
     )
   end
 
@@ -506,17 +538,19 @@ defmodule Bumblebee.Text.Generation do
     if opts[:ignore_output] do
       state.ignored
     else
-      %{
+      merge_maps(state.log_probs, %{
         # Output only the newly generated tokens
         token_ids: state.sequences[[.., length..-1//1]],
         length: state.finished_length - length
-      }
+      })
     end
   end
 
   deftransformp pop_seed(inputs), do: Map.pop!(inputs, "seed")
 
   deftransformp merge_options(left, right), do: left ++ right
+
+  deftransformp merge_maps(left, right), do: Map.merge(left, right)
 
   # Greedy search
 
@@ -533,7 +567,6 @@ defmodule Bumblebee.Text.Generation do
         ) do
     max_length = opts[:max_length]
     pad_token_id = opts[:pad_token_id]
-    eos_token_id = opts[:eos_token_id]
 
     state =
       init_sequences(
@@ -541,7 +574,8 @@ defmodule Bumblebee.Text.Generation do
         padded_batch_item?,
         max_length,
         pad_token_id,
-        logits_processor_init_fun
+        logits_processor_init_fun,
+        opts
       )
 
     # The loop works with inputs of length 1, so if the initial input
@@ -555,8 +589,7 @@ defmodule Bumblebee.Text.Generation do
           params,
           logits_processor_process_fun,
           update_inputs_fun,
-          pad_token_id: pad_token_id,
-          eos_token_id: eos_token_id
+          opts
         )
       else
         {state, inputs}
@@ -572,8 +605,7 @@ defmodule Bumblebee.Text.Generation do
             params,
             logits_processor_process_fun,
             update_inputs_fun,
-            pad_token_id: pad_token_id,
-            eos_token_id: eos_token_id
+            opts
           )
 
         {state, inputs, params}
@@ -587,7 +619,8 @@ defmodule Bumblebee.Text.Generation do
           padded_batch_item?,
           max_length,
           pad_token_id,
-          logits_processor_init_fun
+          logits_processor_init_fun,
+          opts
         ) do
     {batch_size, length} = Nx.shape(decoder_input_ids)
 
@@ -613,7 +646,8 @@ defmodule Bumblebee.Text.Generation do
       finished_length: finished_length,
       # The ignored return value that we attach all hooks to
       ignored: Nx.broadcast(0, {batch_size}),
-      logits_processor_states: logits_processor_init_fun.(context)
+      logits_processor_states: logits_processor_init_fun.(context),
+      log_probs: init_log_probs(batch_size, max_length - length, opts)
     }
   end
 
@@ -630,23 +664,24 @@ defmodule Bumblebee.Text.Generation do
           update_inputs_fun,
           opts
         ) do
-    pad_token_id = opts[:pad_token_id]
-    eos_token_id = opts[:eos_token_id]
-
     outputs = predict_fun.(params, inputs)
 
-    logits = outputs.logits[[.., -1]]
-    {logits, state} = batch_process_logits(logits_processor_process_fun, logits, state)
+    raw_logits = outputs.logits[[.., -1]]
+    {logits, state} = batch_process_logits(logits_processor_process_fun, raw_logits, state)
+    log_probs = log_probs(raw_logits, logits, opts)
     token_id = Nx.argmax(logits, axis: -1)
 
-    state = update_sequences(state, token_id, pad_token_id, eos_token_id)
+    state = update_sequences(state, token_id, log_probs, opts)
 
     inputs = update_inputs_fun.(inputs, outputs.cache, Nx.new_axis(token_id, -1))
 
     {state, inputs}
   end
 
-  defnp update_sequences(state, token_id, pad_token_id, eos_token_id) do
+  defnp update_sequences(state, token_id, log_probs, opts) do
+    pad_token_id = opts[:pad_token_id]
+    eos_token_id = opts[:eos_token_id]
+
     %{
       sequences: sequences,
       length: length,
@@ -658,6 +693,8 @@ defmodule Bumblebee.Text.Generation do
 
     token_ids = Nx.new_axis(token_id, -1)
     sequences = Nx.put_slice(sequences, [0, length], token_ids)
+    token_log_probs = token_log_probs(log_probs, token_ids, opts[:top_log_probs])
+    log_probs = put_log_probs(state.log_probs, token_log_probs, length - input_length)
     length = length + 1
 
     {batch_size, max_length} = Nx.shape(sequences)
@@ -672,6 +709,7 @@ defmodule Bumblebee.Text.Generation do
     finished? = finished_length > 0
     output_length = Nx.broadcast(length - input_length, {batch_size})
     data = %{token_id: token_id, finished?: finished?, length: output_length}
+    data = merge_maps(data, token_log_probs)
     {ignored, _data} = io_call({state.ignored, data}, :token)
 
     %{
@@ -679,7 +717,8 @@ defmodule Bumblebee.Text.Generation do
       | sequences: sequences,
         length: length,
         finished_length: finished_length,
-        ignored: ignored
+        ignored: ignored,
+        log_probs: log_probs
     }
   end
 
@@ -718,6 +757,60 @@ defmodule Bumblebee.Text.Generation do
     {logits, %{state | logits_processor_states: logits_processor_states}}
   end
 
+  # Log probabilities. When disabled, we use empty containers, so that
+  # there is no additional state nor computation
+
+  deftransformp init_log_probs(batch_size, length, opts) do
+    cond do
+      opts[:output_log_probs] == nil or opts[:ignore_output] ->
+        %{}
+
+      top_k = opts[:top_log_probs] ->
+        %{
+          log_prob: Nx.broadcast(0.0, {batch_size, length}),
+          top_token_ids: Nx.broadcast(0, {batch_size, length, top_k}),
+          top_log_probs: Nx.broadcast(0.0, {batch_size, length, top_k})
+        }
+
+      true ->
+        %{log_prob: Nx.broadcast(0.0, {batch_size, length})}
+    end
+  end
+
+  deftransformp log_probs(raw_logits, logits, opts) do
+    # We always use f32, so that the type does not depend on the model
+    # and the sum over vocabulary is accurate
+    log_softmax = &(&1 |> Nx.as_type(:f32) |> Axon.Activations.log_softmax(axis: -1))
+
+    case opts[:output_log_probs] do
+      nil -> {}
+      :raw -> log_softmax.(raw_logits)
+      :processed -> log_softmax.(logits)
+    end
+  end
+
+  deftransformp token_log_probs(log_probs, token_ids, top_k) do
+    if log_probs == {} do
+      %{}
+    else
+      log_prob = log_probs |> Nx.take_along_axis(token_ids, axis: -1) |> Nx.squeeze(axes: [-1])
+
+      if top_k do
+        {top_log_probs, top_token_ids} = Nx.top_k(log_probs, k: top_k)
+        %{log_prob: log_prob, top_token_ids: top_token_ids, top_log_probs: top_log_probs}
+      else
+        %{log_prob: log_prob}
+      end
+    end
+  end
+
+  deftransformp put_log_probs(log_probs, token_log_probs, idx) do
+    Map.new(log_probs, fn {key, tensor} ->
+      start_indices = [0, idx] ++ List.duplicate(0, Nx.rank(tensor) - 2)
+      {key, Nx.put_slice(tensor, start_indices, Nx.new_axis(token_log_probs[key], 1))}
+    end)
+  end
+
   # Contrastive search
 
   defnp contrastive(
@@ -734,7 +827,6 @@ defmodule Bumblebee.Text.Generation do
         ) do
     max_length = opts[:max_length]
     pad_token_id = opts[:pad_token_id]
-    eos_token_id = opts[:eos_token_id]
     top_k = opts[:top_k]
     penalty_alpha = opts[:penalty_alpha]
 
@@ -744,7 +836,8 @@ defmodule Bumblebee.Text.Generation do
         padded_batch_item?,
         max_length,
         pad_token_id,
-        logits_processor_init_fun
+        logits_processor_init_fun,
+        opts
       )
 
     # Step (1)
@@ -767,8 +860,9 @@ defmodule Bumblebee.Text.Generation do
 
     joint_hidden_state = Nx.put_slice(joint_hidden_state, [0, 0, 0], initial_hidden_state)
 
-    logits = outputs.logits[[.., -1]]
-    {logits, state} = batch_process_logits(logits_processor_process_fun, logits, state)
+    raw_logits = outputs.logits[[.., -1]]
+    {logits, state} = batch_process_logits(logits_processor_process_fun, raw_logits, state)
+    log_probs = log_probs(raw_logits, logits, opts)
     scores = Axon.Activations.softmax(logits, axis: -1)
     {top_k_scores, top_k_token_ids} = Nx.top_k(scores, k: top_k)
 
@@ -781,10 +875,12 @@ defmodule Bumblebee.Text.Generation do
     # Step (2)
     # In the loop we make prediction for top-k continuation tokens and
     # pick the best one using the contrastive rank. From the same model
-    # pass we also get the next top-k continuation tokens
+    # pass we also get the next top-k continuation tokens, so the
+    # log probabilities of the picked token are from the previous pass
 
-    {state, _inputs, _params, _joint_hidden_state, _top_k_values} =
-      while {state, inputs, params, joint_hidden_state, {top_k_scores, top_k_token_ids}},
+    {state, _inputs, _params, _joint_hidden_state, _top_k_values, _log_probs} =
+      while {state, inputs, params, joint_hidden_state, {top_k_scores, top_k_token_ids},
+             log_probs},
             continue?(state.finished_length) do
         outputs = predict_fun.(params, inputs)
 
@@ -807,11 +903,12 @@ defmodule Bumblebee.Text.Generation do
 
         token_id = top_k_token_ids |> Nx.flatten() |> Utils.Nx.chunked_take(top_k, selected_idx)
 
-        state = update_sequences(state, token_id, pad_token_id, eos_token_id)
+        state = update_sequences(state, token_id, log_probs, opts)
 
-        logits = outputs.logits[[.., -1]]
-        logits = Utils.Nx.chunked_take(logits, top_k, selected_idx)
-        {logits, state} = batch_process_logits(logits_processor_process_fun, logits, state)
+        raw_logits = outputs.logits[[.., -1]]
+        raw_logits = Utils.Nx.chunked_take(raw_logits, top_k, selected_idx)
+        {logits, state} = batch_process_logits(logits_processor_process_fun, raw_logits, state)
+        log_probs = log_probs(raw_logits, logits, opts)
 
         scores = Axon.Activations.softmax(logits, axis: -1)
         {top_k_scores, top_k_token_ids} = Nx.top_k(scores, k: top_k)
@@ -820,7 +917,7 @@ defmodule Bumblebee.Text.Generation do
         cache = reflect_cache(outputs.cache, top_k, selected_idx, traverse_cache_fun)
         inputs = update_inputs_fun.(inputs, cache, Nx.reshape(top_k_token_ids, {:auto, 1}))
 
-        {state, inputs, params, joint_hidden_state, {top_k_scores, top_k_token_ids}}
+        {state, inputs, params, joint_hidden_state, {top_k_scores, top_k_token_ids}, log_probs}
       end
 
     state
@@ -908,7 +1005,6 @@ defmodule Bumblebee.Text.Generation do
         ) do
     max_length = opts[:max_length]
     pad_token_id = opts[:pad_token_id]
-    eos_token_id = opts[:eos_token_id]
 
     state =
       init_sequences(
@@ -916,7 +1012,8 @@ defmodule Bumblebee.Text.Generation do
         padded_batch_item?,
         max_length,
         pad_token_id,
-        logits_processor_init_fun
+        logits_processor_init_fun,
+        opts
       )
 
     prng_key = seed |> Nx.vectorize(:batch) |> Nx.Random.key()
@@ -933,8 +1030,7 @@ defmodule Bumblebee.Text.Generation do
           prng_key,
           logits_processor_process_fun,
           update_inputs_fun,
-          pad_token_id: pad_token_id,
-          eos_token_id: eos_token_id
+          opts
         )
       else
         {state, inputs, prng_key}
@@ -951,8 +1047,7 @@ defmodule Bumblebee.Text.Generation do
             prng_key,
             logits_processor_process_fun,
             update_inputs_fun,
-            pad_token_id: pad_token_id,
-            eos_token_id: eos_token_id
+            opts
           )
 
         {state, inputs, params, prng_key}
@@ -971,20 +1066,18 @@ defmodule Bumblebee.Text.Generation do
           update_inputs_fun,
           opts \\ []
         ) do
-    pad_token_id = opts[:pad_token_id]
-    eos_token_id = opts[:eos_token_id]
-
     key = Nx.Random.split(prng_key)
     {key, prng_key} = {key[1], key[0]}
 
     outputs = predict_fun.(params, inputs)
 
-    logits = outputs.logits[[.., -1]]
-    {logits, state} = batch_process_logits(logits_processor_process_fun, logits, state)
+    raw_logits = outputs.logits[[.., -1]]
+    {logits, state} = batch_process_logits(logits_processor_process_fun, raw_logits, state)
+    log_probs = log_probs(raw_logits, logits, opts)
     scores = Axon.Activations.softmax(logits)
     token_id = batched_choice(key, scores)
 
-    state = update_sequences(state, token_id, pad_token_id, eos_token_id)
+    state = update_sequences(state, token_id, log_probs, opts)
 
     inputs = update_inputs_fun.(inputs, outputs.cache, Nx.new_axis(token_id, -1))
 
