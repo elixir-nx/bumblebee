@@ -100,7 +100,13 @@ defmodule Bumblebee.Text.TextGenerationTest do
     serving = Bumblebee.Text.generation(model_info, tokenizer, generation_config, stream: true)
 
     stream = Nx.Serving.run(serving, article)
-    assert Enum.to_list(stream) == ["PG&E", " plans", " blackouts", " to reduce"]
+
+    assert Enum.to_list(stream) == [
+             %{text: "PG&E"},
+             %{text: " plans"},
+             %{text: " blackouts"},
+             %{text: " to reduce"}
+           ]
 
     # Raises when a batch is given
     assert_raise ArgumentError,
@@ -156,14 +162,103 @@ defmodule Bumblebee.Text.TextGenerationTest do
     stream = Nx.Serving.run(serving, "Hello darkness")
 
     assert Enum.to_list(stream) == [
-             ",",
-             " I",
-             " am",
-             " a",
-             " man",
-             " of",
-             " light.",
+             %{text: ","},
+             %{text: " I"},
+             %{text: " am"},
+             %{text: " a"},
+             %{text: " man"},
+             %{text: " of"},
+             %{text: " light."},
              {:done, %{token_summary: %{input: 2, output: 8, padding: 8}}}
+           ]
+  end
+
+  test "output tokens" do
+    {:ok, model_info} =
+      Bumblebee.load_model({:hf, "hf-internal-testing/tiny-random-GPT2LMHeadModel"})
+
+    {:ok, tokenizer} =
+      Bumblebee.load_tokenizer({:hf, "hf-internal-testing/tiny-random-GPT2LMHeadModel"})
+
+    {:ok, generation_config} =
+      Bumblebee.load_generation_config({:hf, "hf-internal-testing/tiny-random-GPT2LMHeadModel"})
+
+    # We use " am" as the end-of-sequence token, so that the second
+    # sequence finishes early
+    generation_config =
+      Bumblebee.configure(generation_config,
+        max_new_tokens: 4,
+        eos_token_id: 843,
+        strategy: %{type: :multinomial_sampling, top_k: 2}
+      )
+
+    opts = [output_tokens: true, output_log_probs: :processed, top_log_probs: 3]
+    serving = Bumblebee.Text.generation(model_info, tokenizer, generation_config, opts)
+
+    assert [
+             %{results: [%{tokens: [token | _] = tokens}]},
+             %{results: [%{tokens: [%{token_id: 843, token: " am"}]}]}
+           ] = Nx.Serving.run(serving, [%{text: "cat", seed: 0}, %{text: "cat", seed: 1}])
+
+    assert Enum.map(tokens, & &1.token) == ["at", "ood", " H", " H"]
+
+    # Top tokens ruled out by the sampling are skipped
+    assert %{
+             token_id: 271,
+             log_prob: log_prob,
+             top_tokens: [
+               %{token_id: 271, token: "at", log_prob: log_prob},
+               %{token_id: 843, token: " am", log_prob: other_log_prob}
+             ]
+           } = token
+
+    assert_in_delta log_prob, -0.6528, 1.0e-4
+    assert_in_delta other_log_prob, -0.7352, 1.0e-4
+
+    # An input with padding tokens only is not continued
+    assert %{results: [%{tokens: []}]} = Nx.Serving.run(serving, "<|endoftext|><|endoftext|>")
+
+    # With streaming
+
+    serving =
+      Bumblebee.Text.generation(model_info, tokenizer, generation_config, opts ++ [stream: true])
+
+    assert [%{text: "atood", tokens: [token, _]}, %{text: " H H", tokens: [_, _]}] =
+             serving |> Nx.Serving.run(%{text: "cat", seed: 0}) |> Enum.to_list()
+
+    assert %{token_id: 271, top_tokens: [%{token_id: 271}, %{token_id: 843}]} = token
+    assert_in_delta token.log_prob, -0.6528, 1.0e-4
+  end
+
+  test "output tokens with streaming" do
+    {:ok, model_info} = Bumblebee.load_model({:hf, "openai-community/gpt2"})
+    {:ok, tokenizer} = Bumblebee.load_tokenizer({:hf, "openai-community/gpt2"})
+    {:ok, generation_config} = Bumblebee.load_generation_config({:hf, "openai-community/gpt2"})
+
+    generation_config = Bumblebee.configure(generation_config, max_new_tokens: 8)
+
+    serving =
+      Bumblebee.Text.generation(model_info, tokenizer, generation_config,
+        stream: true,
+        output_tokens: true
+      )
+
+    # The output includes a space, a newline and a CJK character, each
+    # of which ends a chunk differently
+    stream = Nx.Serving.run(serving, "1. 中\n2. 中\n3.")
+
+    assert Enum.to_list(stream) == [
+             %{
+               text: " 中",
+               tokens: [%{token_id: 220, token: " "}, %{token_id: 40792, token: "中"}]
+             },
+             %{text: "\n", tokens: [%{token_id: 198, token: "\n"}]},
+             %{text: "4.", tokens: [%{token_id: 19, token: "4"}, %{token_id: 13, token: "."}]},
+             %{
+               text: " 中",
+               tokens: [%{token_id: 220, token: " "}, %{token_id: 40792, token: "中"}]
+             },
+             %{text: "\n", tokens: [%{token_id: 198, token: "\n"}]}
            ]
   end
 end

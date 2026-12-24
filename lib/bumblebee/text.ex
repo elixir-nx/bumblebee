@@ -129,7 +129,17 @@ defmodule Bumblebee.Text do
   @type generation_input ::
           String.t() | %{:text => String.t(), optional(:seed) => integer() | nil}
   @type generation_output :: %{results: list(generation_result())}
-  @type generation_result :: %{text: String.t(), token_summary: token_summary()}
+  @type generation_result :: %{
+          :text => String.t(),
+          :token_summary => token_summary(),
+          optional(:tokens) => list(generation_token())
+        }
+  @type generation_token :: %{
+          :token_id => Bumblebee.Tokenizer.token_id(),
+          :token => String.t(),
+          optional(:log_prob) => float() | :neg_infinity,
+          optional(:top_tokens) => list(generation_token())
+        }
   @type token_summary :: %{
           input: pos_integer(),
           outout: pos_integer(),
@@ -172,16 +182,32 @@ defmodule Bumblebee.Text do
       Defaults to `false`
 
     * `:stream` - when `true`, the serving immediately returns a
-      stream that emits text chunks as they are generated. Note that
-      when using streaming, only a single input can be given to the
-      serving. To process a batch, call the serving with each input
-      separately. Defaults to `false`
+      stream that emits `%{text: text}` chunks as they are generated.
+      Note that when using streaming, only a single input can be given
+      to the serving. To process a batch, call the serving with each
+      input separately. Defaults to `false`
 
     * `:stream_done` - when `:stream` is enabled, this enables a final
       event, after all chunks have been emitted. The event has the
       shape `{:done, result}`, where `result` includes the same fields
-      as `t:generation_result/0`, except for `:text`, which has been
-      already streamed. Defaults to `false`
+      as `t:generation_result/0`, except for `:text` and `:tokens`,
+      which have been already streamed. Defaults to `false`
+
+    * `:output_tokens` - when `true`, the result includes `:tokens`,
+      a list with every generated token. Each token is decoded on its
+      own, so `:token` may lack the leading space and it is empty for
+      special tokens. When `:stream` is enabled, each chunk includes
+      the tokens with text ending in that chunk, which may be none.
+      Defaults to `false`
+
+    * `:output_log_probs` - includes `:log_prob` in every token, either
+      `:raw`, as given by the model, or `:processed`, after applying
+      all logits processors. Only applies with `:output_tokens`
+
+    * `:top_log_probs` - the number of most likely tokens to include
+      as `:top_tokens` in every token. With `:processed`, tokens ruled
+      out by the logits processors are skipped. Only applies with
+      `:output_log_probs`
 
   ## Examples
 
@@ -212,8 +238,9 @@ defmodule Bumblebee.Text do
       serving = Bumblebee.Text.generation(model_info, tokenizer, generation_config, stream: true)
 
       Nx.Serving.run(serving, "Elixir is a functional") |> Enum.to_list()
-      #=> [" programming", " language", " that", " is", " designed", " to", " be", " used", " in", " a",
-      #=>  " variety", " of", " applications.", " It"]
+      #=> [%{text: " programming"}, %{text: " language"}, %{text: " that"}, %{text: " is"},
+      #=>  %{text: " designed"}, %{text: " to"}, %{text: " be"}, %{text: " used"}, %{text: " in"},
+      #=>  %{text: " a"}, %{text: " variety"}, %{text: " of"}, %{text: " applications."}, %{text: " It"}]
 
   """
   @spec generation(
@@ -251,7 +278,8 @@ defmodule Bumblebee.Text do
 
   ## Options
 
-  See `generation/4` for available options.
+  See `generation/4` for available options, except for `:output_tokens`,
+  `:output_log_probs` and `:top_log_probs`.
 
   ## Examples
 

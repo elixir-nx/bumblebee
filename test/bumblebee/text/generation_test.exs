@@ -197,6 +197,69 @@ defmodule Bumblebee.Text.GenerationTest do
     assert_equal(token_ids[[1, 2]], 80)
   end
 
+  test "log probabilities" do
+    assert {:ok, %{model: model, params: params, spec: spec}} =
+             Bumblebee.load_model({:hf, "hf-internal-testing/tiny-random-GPT2LMHeadModel"})
+
+    {:ok, generation_config} =
+      Bumblebee.load_generation_config({:hf, "hf-internal-testing/tiny-random-GPT2LMHeadModel"})
+
+    input_ids = Nx.tensor([[10, 20, 30, 40], [50, 60, 70, 80]])
+
+    inputs = %{
+      "input_ids" => input_ids,
+      "attention_mask" => Nx.broadcast(1, input_ids),
+      "seed" => Nx.tensor([0, 1], type: :s64)
+    }
+
+    for strategy <- [
+          %{type: :greedy_search},
+          %{type: :multinomial_sampling},
+          %{type: :contrastive_search, top_k: 4, alpha: 0.6}
+        ] do
+      generation_config =
+        Bumblebee.configure(generation_config,
+          max_new_tokens: 5,
+          strategy: strategy,
+          temperature: 0.5
+        )
+
+      [raw, processed] =
+        for output_log_probs <- [:raw, :processed] do
+          generate =
+            Bumblebee.Text.Generation.build_generate(model, spec, generation_config,
+              output_log_probs: output_log_probs,
+              top_log_probs: 3
+            )
+
+          Nx.Defn.jit_apply(generate, [params, inputs], compiler: EXLA)
+        end
+
+      assert_equal(raw.token_ids, processed.token_ids)
+
+      # We do a single pass with the whole sequence, where the logits at
+      # each position correspond to the next token
+      sequences = Nx.concatenate([input_ids, raw.token_ids], axis: 1)
+      %{logits: logits} = Axon.predict(model, params, %{"input_ids" => sequences})
+      logits = logits[[.., 3..-2//1]]
+
+      # The processed log probabilities account for the temperature
+      for {outputs, logits} <- [{raw, logits}, {processed, Nx.divide(logits, 0.5)}] do
+        log_probs = Axon.Activations.log_softmax(logits)
+        token_ids = Nx.new_axis(outputs.token_ids, -1)
+
+        expected_log_prob =
+          log_probs |> Nx.take_along_axis(token_ids, axis: -1) |> Nx.squeeze(axes: [-1])
+
+        {expected_top_log_probs, expected_top_token_ids} = Nx.top_k(log_probs, k: 3)
+
+        assert_all_close(outputs.log_prob, expected_log_prob)
+        assert_all_close(outputs.top_log_probs, expected_top_log_probs)
+        assert_equal(outputs.top_token_ids, expected_top_token_ids)
+      end
+    end
+  end
+
   defmodule StatefulLogitsProcessing do
     @moduledoc false
 
