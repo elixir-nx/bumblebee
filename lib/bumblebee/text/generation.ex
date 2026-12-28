@@ -288,7 +288,7 @@ defmodule Bumblebee.Text.Generation do
       prepare_inputs_fun = fn inputs, params ->
         encoder_outputs = encoder_predict_fun.(params, inputs)
 
-        padded_batch_item? = padded_batch_item?(encoder_input(inputs))
+        padded_batch_item? = padded_batch_item?(inputs)
         batch_size = Nx.axis_size(encoder_input(inputs), 0)
 
         inputs = Map.put(inputs, "encoder_hidden_state", encoder_outputs.hidden_state)
@@ -308,7 +308,7 @@ defmodule Bumblebee.Text.Generation do
       {prepare_inputs_fun, update_inputs_fun}
     else
       prepare_inputs_fun = fn inputs, _params ->
-        padded_batch_item? = padded_batch_item?(inputs["input_ids"])
+        padded_batch_item? = padded_batch_item?(inputs)
         sequence_length = Nx.axis_size(inputs["input_ids"], 1)
         max_length = max_length_fun.(sequence_length)
         inputs = prepare_decoder_inputs(inputs, "", spec, model, max_length)
@@ -330,16 +330,24 @@ defmodule Bumblebee.Text.Generation do
     inputs["input_ids"] || inputs["input_features"] || inputs["pixel_values"]
   end
 
-  defp padded_batch_item?(input) do
+  # Token id 0 can be a valid token. Only the attention mask identifies padding.
+  defp padded_batch_item?(%{"input_ids" => input_ids} = inputs) do
+    mask = inputs["attention_mask"] || Nx.broadcast(1, input_ids)
+    mask |> Nx.equal(0) |> Nx.all(axes: [1])
+  end
+
+  defp padded_batch_item?(inputs) do
+    input = encoder_input(inputs)
     [_ | non_batch_axes] = Nx.axes(input)
-    # We check each batch item if it is full of zeros, in which case
-    # case we assume it's padding, not an actual input.
     input |> Nx.equal(0) |> Nx.all(axes: non_batch_axes)
   end
 
   defp prepare_decoder_inputs(inputs, prefix, spec, model, max_length) do
-    input_ids = inputs[prefix <> "input_ids"]
+    # Single-token inputs enter the generation loop directly. Match the types
+    # of the generated token ids and the decoder cache.
+    input_ids = Nx.as_type(inputs[prefix <> "input_ids"], :s32)
     attention_mask = inputs[prefix <> "attention_mask"] || Nx.broadcast(1, input_ids)
+    attention_mask = Nx.as_type(attention_mask, :s32)
 
     position_ids =
       attention_mask
@@ -352,6 +360,7 @@ defmodule Bumblebee.Text.Generation do
 
     inputs =
       inputs
+      |> Map.put(prefix <> "input_ids", input_ids)
       |> Map.put(prefix <> "attention_mask", attention_mask)
       |> Map.put(prefix <> "position_ids", position_ids)
 
@@ -633,7 +642,7 @@ defmodule Bumblebee.Text.Generation do
     # means that it has not been finished yet. If there are padding
     # batch inputs, we immediately mark them as finished, otherwise
     # they could produce arbitrary tokens until we reach max length.
-    finished_length = Nx.select(padded_batch_item?, 1, 0)
+    finished_length = Nx.select(padded_batch_item?, length, 0)
 
     context = %{
       sequence: Nx.vectorize(sequences, :batch),
@@ -701,7 +710,7 @@ defmodule Bumblebee.Text.Generation do
     log_probs = put_log_probs(state.log_probs, token_log_probs, length - input_length)
     length = length + 1
 
-    {batch_size, max_length} = Nx.shape(sequences)
+    max_length = Nx.axis_size(sequences, 1)
 
     finished_length =
       Nx.select(
@@ -711,7 +720,7 @@ defmodule Bumblebee.Text.Generation do
       )
 
     finished? = finished_length > 0
-    output_length = Nx.broadcast(length - input_length, {batch_size})
+    output_length = Nx.select(finished?, finished_length, length) - input_length
     data = %{token_id: token_id, finished?: finished?, length: output_length}
     data = merge_maps(data, token_log_probs)
     {ignored, _data} = io_call({state.ignored, data}, :token)

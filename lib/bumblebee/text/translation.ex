@@ -73,7 +73,10 @@ defmodule Bumblebee.Text.Translation do
 
         fn inputs ->
           inputs = Shared.maybe_pad(inputs, batch_size)
-          generate_fun.(params, inputs) |> Shared.serving_post_computation()
+          output = generate_fun.(params, inputs)
+
+          # Transferring the dummy output would release a buffer shared with the token hook.
+          if opts[:stream], do: output, else: Shared.serving_post_computation(output)
         end
       end,
       defn_options

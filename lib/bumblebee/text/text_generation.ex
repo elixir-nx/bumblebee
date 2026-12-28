@@ -75,7 +75,10 @@ defmodule Bumblebee.Text.TextGeneration do
 
         fn inputs ->
           inputs = Shared.maybe_pad(inputs, batch_size)
-          generate_fun.(params, inputs) |> Shared.serving_post_computation()
+          output = generate_fun.(params, inputs)
+
+          # Transferring the dummy output would release a buffer shared with the token hook.
+          if opts[:stream], do: output, else: Shared.serving_post_computation(output)
         end
       end,
       defn_options
@@ -130,19 +133,19 @@ defmodule Bumblebee.Text.TextGeneration do
       serving,
       fn {%{token_ids: token_ids, length: length} = output, _metadata},
          {multi?, input_length, input_padded_length} ->
-        decoded = Bumblebee.Tokenizer.decode(tokenizer, token_ids)
         output_length = Nx.to_flat_list(length)
+        token_ids = Enum.zip_with(Nx.to_list(token_ids), output_length, &Enum.take/2)
+        decoded = Bumblebee.Tokenizer.decode(tokenizer, token_ids)
         input_length = Nx.to_flat_list(input_length)
 
         Enum.zip_with(
-          [Enum.with_index(decoded), output_length, input_length],
-          fn [{decoded, idx}, output_length, input_length] ->
+          [Enum.with_index(decoded), token_ids, output_length, input_length],
+          fn [{decoded, idx}, token_ids, output_length, input_length] ->
             token_summary = token_summary(input_length, input_padded_length, output_length)
             result = %{text: decoded, token_summary: token_summary}
 
             if output_tokens? do
               output = Bumblebee.Utils.Nx.map(output, & &1[idx])
-              token_ids = output.token_ids |> Nx.to_list() |> Enum.take(max(output_length, 0))
               %{results: [Map.put(result, :tokens, output_tokens(tokenizer, token_ids, output))]}
             else
               %{results: [result]}
@@ -161,9 +164,18 @@ defmodule Bumblebee.Text.TextGeneration do
                                            {false = _multi?, input_length, input_padded_length} ->
       [input_length] = Nx.to_flat_list(input_length)
 
+      done = fn output_length ->
+        summary = token_summary(input_length, input_padded_length, output_length)
+        {:done, %{token_summary: summary}}
+      end
+
       Stream.transform(stream, %{tokens: [], consumed_size: 0, finished?: false, pending: []}, fn
         _event, %{finished?: true} = state ->
           {:halt, state}
+
+        _event, state when input_length == 0 ->
+          items = if stream_done?, do: [done.(0)], else: []
+          {items, %{state | finished?: true}}
 
         {:token,
          {_ignored, %{token_id: token_id, finished?: finished?, length: output_length} = output}},
@@ -216,9 +228,7 @@ defmodule Bumblebee.Text.TextGeneration do
 
           if finished? and stream_done? do
             output_length = Nx.to_number(output_length[0])
-            token_summary = token_summary(input_length, input_padded_length, output_length)
-            done = {:done, %{token_summary: token_summary}}
-            {items ++ [done], state}
+            {items ++ [done.(output_length)], state}
           else
             {items, state}
           end

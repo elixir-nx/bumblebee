@@ -198,7 +198,7 @@ defmodule Bumblebee.Text.TextGenerationTest do
 
     assert [
              %{results: [%{tokens: tokens1}]},
-             %{results: [%{tokens: tokens2}]}
+             %{results: [%{text: " has", tokens: tokens2}]}
            ] = Nx.Serving.run(serving, [input1, input2])
 
     assert Enum.map(tokens1, & &1.token) == ["'s", " chief", " executive", ","]

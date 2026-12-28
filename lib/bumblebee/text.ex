@@ -141,8 +141,8 @@ defmodule Bumblebee.Text do
           optional(:top_tokens) => list(generation_token())
         }
   @type token_summary :: %{
-          input: pos_integer(),
-          outout: pos_integer(),
+          input: non_neg_integer(),
+          output: non_neg_integer(),
           padding: non_neg_integer()
         }
 

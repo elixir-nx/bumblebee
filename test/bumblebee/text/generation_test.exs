@@ -28,6 +28,23 @@ defmodule Bumblebee.Text.GenerationTest do
     assert_equal(token_ids, Nx.tensor([[80, 80, 80]]))
   end
 
+  test "uses the attention mask to distinguish padding from token id zero" do
+    {:ok, %{model: model, params: params, spec: spec}} =
+      Bumblebee.load_model({:hf, "hf-internal-testing/tiny-random-GPT2LMHeadModel"})
+
+    {:ok, config} =
+      Bumblebee.load_generation_config({:hf, "hf-internal-testing/tiny-random-GPT2LMHeadModel"})
+
+    config = Bumblebee.configure(config, max_new_tokens: 2, eos_token_id: nil, pad_token_id: 0)
+    generate = Bumblebee.Text.Generation.build_generate(model, spec, config)
+
+    inputs = %{"input_ids" => Nx.tensor([[0, 0], [0, 0]]), "seed" => Nx.tensor([0, 1])}
+    masked = Map.put(inputs, "attention_mask", Nx.tensor([[1, 1], [0, 0]]))
+
+    assert_equal(generate.(params, masked).length, Nx.tensor([2, 0]))
+    assert_equal(generate.(params, inputs).length, Nx.tensor([2, 2]))
+  end
+
   test "encoder-decoder model" do
     assert {:ok, %{model: model, params: params, spec: spec}} =
              Bumblebee.load_model(
