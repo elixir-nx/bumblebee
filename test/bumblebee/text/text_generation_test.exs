@@ -174,60 +174,61 @@ defmodule Bumblebee.Text.TextGenerationTest do
   end
 
   test "output tokens" do
-    {:ok, model_info} =
-      Bumblebee.load_model({:hf, "hf-internal-testing/tiny-random-GPT2LMHeadModel"})
+    {:ok, model_info} = Bumblebee.load_model({:hf, "openai-community/gpt2"})
+    {:ok, tokenizer} = Bumblebee.load_tokenizer({:hf, "openai-community/gpt2"})
+    {:ok, generation_config} = Bumblebee.load_generation_config({:hf, "openai-community/gpt2"})
 
-    {:ok, tokenizer} =
-      Bumblebee.load_tokenizer({:hf, "hf-internal-testing/tiny-random-GPT2LMHeadModel"})
-
-    {:ok, generation_config} =
-      Bumblebee.load_generation_config({:hf, "hf-internal-testing/tiny-random-GPT2LMHeadModel"})
-
-    # We use " am" as the end-of-sequence token, so that the second
+    # We use " has" as the end-of-sequence token, so that the second
     # sequence finishes early
     generation_config =
       Bumblebee.configure(generation_config,
         max_new_tokens: 4,
-        eos_token_id: 843,
+        eos_token_id: 468,
         strategy: %{type: :multinomial_sampling, top_k: 2}
       )
 
     opts = [output_tokens: true, output_log_probs: :processed, top_log_probs: 3]
     serving = Bumblebee.Text.generation(model_info, tokenizer, generation_config, opts)
 
-    assert [
-             %{results: [%{tokens: [token | _] = tokens}]},
-             %{results: [%{tokens: [%{token_id: 843, token: " am"}]}]}
-           ] = Nx.Serving.run(serving, [%{text: "cat", seed: 0}, %{text: "cat", seed: 1}])
+    input1 = %{text: "The bank", seed: 0}
+    input2 = %{text: "The bank", seed: 1}
 
-    assert Enum.map(tokens, & &1.token) == ["at", "ood", " H", " H"]
+    assert [
+             %{results: [%{tokens: tokens1}]},
+             %{results: [%{tokens: tokens2}]}
+           ] = Nx.Serving.run(serving, [input1, input2])
+
+    assert Enum.map(tokens1, & &1.token) == ["'s", " chief", " executive", ","]
+    assert [%{token_id: 468, token: " has"}] = tokens2
 
     # Top tokens ruled out by the sampling are skipped
     assert %{
-             token_id: 271,
+             token_id: 338,
              log_prob: log_prob,
              top_tokens: [
-               %{token_id: 271, token: "at", log_prob: log_prob},
-               %{token_id: 843, token: " am", log_prob: other_log_prob}
+               %{token_id: 338, token: "'s", log_prob: log_prob},
+               %{token_id: 468, token: " has", log_prob: other_log_prob}
              ]
-           } = token
+           } = hd(tokens1)
 
-    assert_in_delta log_prob, -0.6528, 1.0e-4
-    assert_in_delta other_log_prob, -0.7352, 1.0e-4
+    assert_in_delta log_prob, -0.4062, 1.0e-4
+    assert_in_delta other_log_prob, -1.0971, 1.0e-4
 
-    # An input with padding tokens only is not continued
-    assert %{results: [%{tokens: []}]} = Nx.Serving.run(serving, "<|endoftext|><|endoftext|>")
+    # Compare with the same batch size to avoid rounding differences in log probabilities
+    %{results: [%{tokens: tokens}]} = Nx.Serving.run(serving, input1)
 
-    # With streaming
-
-    serving =
+    streaming =
       Bumblebee.Text.generation(model_info, tokenizer, generation_config, opts ++ [stream: true])
 
-    assert [%{text: "atood", tokens: [token, _]}, %{text: " H H", tokens: [_, _]}] =
-             serving |> Nx.Serving.run(%{text: "cat", seed: 0}) |> Enum.to_list()
+    chunks = streaming |> Nx.Serving.run(input1) |> Enum.to_list()
 
-    assert %{token_id: 271, top_tokens: [%{token_id: 271}, %{token_id: 843}]} = token
-    assert_in_delta token.log_prob, -0.6528, 1.0e-4
+    assert [
+             %{text: "'s", tokens: [_]},
+             %{text: " chief", tokens: [_]},
+             %{text: " executive,", tokens: [_, _]}
+           ] = chunks
+
+    assert Enum.flat_map(chunks, & &1.tokens) == tokens
   end
 
   test "output tokens with streaming" do

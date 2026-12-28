@@ -8,10 +8,13 @@ defmodule Bumblebee.Text.Translation do
     opts =
       Keyword.validate!(opts, [
         :compile,
+        :output_log_probs,
+        :top_log_probs,
         defn_options: [],
         preallocate_params: false,
         stream: false,
-        stream_done: false
+        stream_done: false,
+        output_tokens: false
       ])
 
     %{model: model, params: params, spec: spec} = model_info
@@ -41,7 +44,9 @@ defmodule Bumblebee.Text.Translation do
 
     generate_fun =
       Bumblebee.Text.Generation.build_generate(model, spec, generation_config,
-        ignore_output: opts[:stream]
+        ignore_output: opts[:stream],
+        output_log_probs: opts[:output_log_probs],
+        top_log_probs: opts[:top_log_probs]
       )
 
     batch_keys = Shared.sequence_batch_keys(sequence_length)
@@ -123,7 +128,12 @@ defmodule Bumblebee.Text.Translation do
 
       {batch, {multi?, input_length, input_padded_length}}
     end)
-    |> Text.TextGeneration.add_postprocessing(opts[:stream], opts[:stream_done], tokenizer)
+    |> Text.TextGeneration.add_postprocessing(
+      opts[:stream],
+      opts[:stream_done],
+      tokenizer,
+      opts[:output_tokens]
+    )
   end
 
   defp validate_input(

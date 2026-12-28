@@ -278,8 +278,7 @@ defmodule Bumblebee.Text do
 
   ## Options
 
-  See `generation/4` for available options, except for `:output_tokens`,
-  `:output_log_probs` and `:top_log_probs`.
+  See `generation/4` for available options.
 
   ## Examples
 

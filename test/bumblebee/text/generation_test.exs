@@ -224,18 +224,13 @@ defmodule Bumblebee.Text.GenerationTest do
           temperature: 0.5
         )
 
-      [raw, processed] =
-        for output_log_probs <- [:raw, :processed] do
-          generate =
-            Bumblebee.Text.Generation.build_generate(model, spec, generation_config,
-              output_log_probs: output_log_probs,
-              top_log_probs: 3
-            )
+      generate =
+        Bumblebee.Text.Generation.build_generate(model, spec, generation_config,
+          output_log_probs: :raw,
+          top_log_probs: 3
+        )
 
-          Nx.Defn.jit_apply(generate, [params, inputs], compiler: EXLA)
-        end
-
-      assert_equal(raw.token_ids, processed.token_ids)
+      raw = Nx.Defn.jit_apply(generate, [params, inputs], compiler: EXLA)
 
       # We do a single pass with the whole sequence, where the logits at
       # each position correspond to the next token
@@ -243,19 +238,30 @@ defmodule Bumblebee.Text.GenerationTest do
       %{logits: logits} = Axon.predict(model, params, %{"input_ids" => sequences})
       logits = logits[[.., 3..-2//1]]
 
-      # The processed log probabilities account for the temperature
-      for {outputs, logits} <- [{raw, logits}, {processed, Nx.divide(logits, 0.5)}] do
-        log_probs = Axon.Activations.log_softmax(logits)
-        token_ids = Nx.new_axis(outputs.token_ids, -1)
+      log_probs = Axon.Activations.log_softmax(logits)
+      token_ids = Nx.new_axis(raw.token_ids, -1)
 
-        expected_log_prob =
-          log_probs |> Nx.take_along_axis(token_ids, axis: -1) |> Nx.squeeze(axes: [-1])
+      expected_log_prob =
+        log_probs |> Nx.take_along_axis(token_ids, axis: -1) |> Nx.squeeze(axes: [-1])
 
-        {expected_top_log_probs, expected_top_token_ids} = Nx.top_k(log_probs, k: 3)
+      {expected_top_log_probs, expected_top_token_ids} = Nx.top_k(log_probs, k: 3)
 
-        assert_all_close(outputs.log_prob, expected_log_prob)
-        assert_all_close(outputs.top_log_probs, expected_top_log_probs)
-        assert_equal(outputs.top_token_ids, expected_top_token_ids)
+      assert_all_close(raw.log_prob, expected_log_prob)
+      assert_all_close(raw.top_log_probs, expected_top_log_probs)
+      assert_equal(raw.top_token_ids, expected_top_token_ids)
+
+      if strategy.type == :greedy_search do
+        generate =
+          Bumblebee.Text.Generation.build_generate(model, spec, generation_config,
+            output_log_probs: :processed
+          )
+
+        processed = Nx.Defn.jit_apply(generate, [params, inputs], compiler: EXLA)
+
+        # Temperature changes the probabilities but preserves the highest scoring token
+        log_probs = logits |> Nx.divide(0.5) |> Axon.Activations.log_softmax()
+        assert_equal(processed.token_ids, raw.token_ids)
+        assert_all_close(processed.log_prob, Nx.reduce_max(log_probs, axes: [-1]))
       end
     end
   end

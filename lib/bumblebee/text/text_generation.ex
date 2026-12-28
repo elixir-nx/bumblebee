@@ -125,9 +125,7 @@ defmodule Bumblebee.Text.TextGeneration do
   end
 
   @doc false
-  def add_postprocessing(serving, stream, stream_done, tokenizer, output_tokens \\ false)
-
-  def add_postprocessing(serving, false, _stream_done, tokenizer, output_tokens) do
+  def add_postprocessing(serving, false, _stream_done?, tokenizer, output_tokens?) do
     Nx.Serving.client_postprocessing(
       serving,
       fn {%{token_ids: token_ids, length: length} = output, _metadata},
@@ -142,7 +140,7 @@ defmodule Bumblebee.Text.TextGeneration do
             token_summary = token_summary(input_length, input_padded_length, output_length)
             result = %{text: decoded, token_summary: token_summary}
 
-            if output_tokens do
+            if output_tokens? do
               output = Bumblebee.Utils.Nx.map(output, & &1[idx])
               token_ids = output.token_ids |> Nx.to_list() |> Enum.take(max(output_length, 0))
               %{results: [Map.put(result, :tokens, output_tokens(tokenizer, token_ids, output))]}
@@ -156,7 +154,7 @@ defmodule Bumblebee.Text.TextGeneration do
     )
   end
 
-  def add_postprocessing(serving, true, stream_done, tokenizer, output_tokens) do
+  def add_postprocessing(serving, true, stream_done?, tokenizer, output_tokens?) do
     serving
     |> Nx.Serving.streaming(hooks: [:token])
     |> Nx.Serving.client_postprocessing(fn stream,
@@ -176,7 +174,7 @@ defmodule Bumblebee.Text.TextGeneration do
           state = %{state | tokens: state.tokens ++ [token_id], finished?: finished?}
 
           # Tokens to include in the next chunk
-          tokens = if output_tokens, do: output_tokens(tokenizer, [token_id], output), else: []
+          tokens = if output_tokens?, do: output_tokens(tokenizer, [token_id], output), else: []
           state = update_in(state.pending, &(&1 ++ tokens))
 
           chunk = pending_chunk(tokenizer, state)
@@ -186,13 +184,13 @@ defmodule Bumblebee.Text.TextGeneration do
               # When the sequence is finished early or we reach a newline,
               # we flush the cache
               finished? or String.ends_with?(chunk, "\n") ->
-                items = [text_chunk(chunk, state.pending, output_tokens)]
+                items = [text_chunk(chunk, state.pending, output_tokens?)]
                 {items, %{state | tokens: [], consumed_size: 0, pending: []}}
 
               # CJK characters are tokenized atomically, so we can emit
               # the chunk
               chunk != "" and cjk_codepoint?(last_codepoint(chunk)) ->
-                items = [text_chunk(chunk, state.pending, output_tokens)]
+                items = [text_chunk(chunk, state.pending, output_tokens?)]
                 state = update_in(state.consumed_size, &(&1 + byte_size(chunk)))
                 {items, %{state | pending: []}}
 
@@ -206,7 +204,7 @@ defmodule Bumblebee.Text.TextGeneration do
                   # keep that token for the next chunk
                   {tokens, pending} = Enum.split(state.pending, -1)
                   state = update_in(state.consumed_size, &(&1 + space_idx))
-                  {[text_chunk(chunk, tokens, output_tokens)], %{state | pending: pending}}
+                  {[text_chunk(chunk, tokens, output_tokens?)], %{state | pending: pending}}
                 else
                   {[], state}
                 end
@@ -215,7 +213,7 @@ defmodule Bumblebee.Text.TextGeneration do
                 {[], state}
             end
 
-          if finished? and stream_done do
+          if finished? and stream_done? do
             output_length = Nx.to_number(output_length[0])
             token_summary = token_summary(input_length, input_padded_length, output_length)
             done = {:done, %{token_summary: token_summary}}
@@ -227,8 +225,8 @@ defmodule Bumblebee.Text.TextGeneration do
     end)
   end
 
-  defp text_chunk(text, tokens, output_tokens) do
-    if output_tokens, do: %{text: text, tokens: tokens}, else: %{text: text}
+  defp text_chunk(text, tokens, output_tokens?) do
+    if output_tokens?, do: %{text: text, tokens: tokens}, else: %{text: text}
   end
 
   defp token_summary(input_length, input_padded_length, output_length) do
@@ -242,26 +240,34 @@ defmodule Bumblebee.Text.TextGeneration do
   # Builds token maps for a single sequence, given its token ids and
   # output tensors with one entry per token
   defp output_tokens(tokenizer, token_ids, output) do
-    token = &%{token_id: &1, token: Bumblebee.Tokenizer.decode(tokenizer, [&1])}
+    tokens = Enum.map(token_ids, &decode_token(tokenizer, &1))
 
-    lists =
-      for key <- [:log_prob, :top_token_ids, :top_log_probs], t = output[key], do: Nx.to_list(t)
+    tokens =
+      if log_prob = output[:log_prob] do
+        Enum.zip_with(tokens, Nx.to_list(log_prob), &Map.put(&1, :log_prob, &2))
+      else
+        tokens
+      end
 
-    Enum.zip_with([token_ids | lists], fn
-      [token_id] ->
-        token.(token_id)
+    if output[:top_token_ids] do
+      top_token_ids = Nx.to_list(output.top_token_ids)
+      top_log_probs = Nx.to_list(output.top_log_probs)
 
-      [token_id, log_prob] ->
-        Map.put(token.(token_id), :log_prob, log_prob)
-
-      [token_id, log_prob, top_token_ids, top_log_probs] ->
+      Enum.zip_with([tokens, top_token_ids, top_log_probs], fn [token, ids, log_probs] ->
         top_tokens =
-          Enum.zip_with(top_token_ids, top_log_probs, &Map.put(token.(&1), :log_prob, &2))
+          Enum.zip_with(ids, log_probs, &Map.put(decode_token(tokenizer, &1), :log_prob, &2))
 
         # Skip tokens ruled out by logits processors
         top_tokens = Enum.reject(top_tokens, &(&1.log_prob == :neg_infinity))
-        Map.merge(token.(token_id), %{log_prob: log_prob, top_tokens: top_tokens})
-    end)
+        Map.put(token, :top_tokens, top_tokens)
+      end)
+    else
+      tokens
+    end
+  end
+
+  defp decode_token(tokenizer, token_id) do
+    %{token_id: token_id, token: Bumblebee.Tokenizer.decode(tokenizer, [token_id])}
   end
 
   defp pending_chunk(tokenizer, state) do

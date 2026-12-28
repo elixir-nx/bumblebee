@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 * Added `:strict` option to `Bumblebee.load_model/2`, which raises if any parameter is missing from the checkpoint or has a mismatched shape
-* Added `:output_tokens`, `:output_log_probs` and `:top_log_probs` options to `Bumblebee.Text.generation/4`, to return the generated tokens and their log probabilities
+* Added `:output_tokens`, `:output_log_probs` and `:top_log_probs` options to `Bumblebee.Text.generation/4` and `Bumblebee.Text.translation/4` to return the generated tokens and their log probabilities
 
 ### Changed
 
