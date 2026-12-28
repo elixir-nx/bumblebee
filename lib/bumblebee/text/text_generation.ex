@@ -187,9 +187,10 @@ defmodule Bumblebee.Text.TextGeneration do
                 items = [text_chunk(chunk, state.pending, output_tokens?)]
                 {items, %{state | tokens: [], consumed_size: 0, pending: []}}
 
-              # CJK characters are tokenized atomically, so we can emit
-              # the chunk
-              chunk != "" and cjk_codepoint?(last_codepoint(chunk)) ->
+              # Emit letters, marks, numbers and whitespace without waiting
+              # for a word boundary. Also emit chunks ending in a CJK character.
+              chunk =~ ~r/^[\p{L}\p{M}\p{N}\s]+$/u or
+                  (chunk != "" and cjk_codepoint?(last_codepoint(chunk))) ->
                 items = [text_chunk(chunk, state.pending, output_tokens?)]
                 state = update_in(state.consumed_size, &(&1 + byte_size(chunk)))
                 {items, %{state | pending: []}}

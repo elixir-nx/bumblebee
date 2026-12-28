@@ -240,7 +240,7 @@ defmodule Bumblebee.Text do
       Nx.Serving.run(serving, "Elixir is a functional") |> Enum.to_list()
       #=> [%{text: " programming"}, %{text: " language"}, %{text: " that"}, %{text: " is"},
       #=>  %{text: " designed"}, %{text: " to"}, %{text: " be"}, %{text: " used"}, %{text: " in"},
-      #=>  %{text: " a"}, %{text: " variety"}, %{text: " of"}, %{text: " applications."}, %{text: " It"}]
+      #=>  %{text: " a"}, %{text: " variety"}, %{text: " of"}, %{text: " applications"}, %{text: ". It"}]
 
   """
   @spec generation(

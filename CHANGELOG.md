@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+* Text generation and translation now stream letters, marks, numbers and whitespace without waiting for a word boundary
 * Missing and mismatched parameters in `Bumblebee.load_model/2` are now logged as warnings instead of debug messages
 * **(Breaking)** Changed `Bumblebee.Text.generation/4` and `Bumblebee.Text.translation/4` with `stream: true` to emit `%{text: text}` maps instead of strings
 

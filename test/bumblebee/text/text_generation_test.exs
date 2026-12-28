@@ -102,10 +102,13 @@ defmodule Bumblebee.Text.TextGenerationTest do
     stream = Nx.Serving.run(serving, article)
 
     assert Enum.to_list(stream) == [
-             %{text: "PG&E"},
-             %{text: " plans"},
-             %{text: " blackouts"},
-             %{text: " to reduce"}
+             %{text: "PG"},
+             %{text: "&E"},
+             %{text: " plans black"},
+             %{text: "out"},
+             %{text: "s"},
+             %{text: " to"},
+             %{text: " reduce"}
            ]
 
     # Raises when a batch is given
@@ -163,12 +166,12 @@ defmodule Bumblebee.Text.TextGenerationTest do
 
     assert Enum.to_list(stream) == [
              %{text: ","},
-             %{text: " I"},
-             %{text: " am"},
+             %{text: " I am"},
              %{text: " a"},
              %{text: " man"},
              %{text: " of"},
-             %{text: " light."},
+             %{text: " light"},
+             %{text: "."},
              {:done, %{token_summary: %{input: 2, output: 8, padding: 8}}}
            ]
   end
@@ -224,8 +227,8 @@ defmodule Bumblebee.Text.TextGenerationTest do
 
     assert [
              %{text: "'s", tokens: [_]},
-             %{text: " chief", tokens: [_]},
-             %{text: " executive,", tokens: [_, _]}
+             %{text: " chief executive", tokens: [_, _]},
+             %{text: ",", tokens: [_]}
            ] = chunks
 
     assert Enum.flat_map(chunks, & &1.tokens) == tokens
@@ -249,12 +252,11 @@ defmodule Bumblebee.Text.TextGenerationTest do
     stream = Nx.Serving.run(serving, "1. 中\n2. 中\n3.")
 
     assert Enum.to_list(stream) == [
-             %{
-               text: " 中",
-               tokens: [%{token_id: 220, token: " "}, %{token_id: 40792, token: "中"}]
-             },
+             %{text: " ", tokens: [%{token_id: 220, token: " "}]},
+             %{text: "中", tokens: [%{token_id: 40792, token: "中"}]},
              %{text: "\n", tokens: [%{token_id: 198, token: "\n"}]},
-             %{text: "4.", tokens: [%{token_id: 19, token: "4"}, %{token_id: 13, token: "."}]},
+             %{text: "4", tokens: [%{token_id: 19, token: "4"}]},
+             %{text: ".", tokens: [%{token_id: 13, token: "."}]},
              %{
                text: " 中",
                tokens: [%{token_id: 220, token: " "}, %{token_id: 40792, token: "中"}]
