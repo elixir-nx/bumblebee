@@ -46,7 +46,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisperTest do
       |> File.read!()
       |> Nx.from_binary(:f32)
 
-    assert Nx.Serving.run(serving, audio) == %{
+    assert drop_avg_log_prob(Nx.Serving.run(serving, audio)) == %{
              chunks: [
                %{
                  text: " Tower of strength.",
@@ -55,6 +55,81 @@ defmodule Bumblebee.Audio.SpeechToTextWhisperTest do
                }
              ]
            }
+  end
+
+  test "returns average log probability of the tokens in each chunk", ctx do
+    %{
+      model_info: model_info,
+      featurizer: featurizer,
+      tokenizer: tokenizer,
+      generation_config: generation_config
+    } = ctx
+
+    serving =
+      Bumblebee.Audio.speech_to_text_whisper(
+        model_info,
+        featurizer,
+        tokenizer,
+        generation_config,
+        language: "en",
+        defn_options: [compiler: EXLA]
+      )
+
+    audio =
+      Path.join(
+        @audio_dir,
+        "common_voice/a6c7706a220eeea7ee3687c1122fe7ac17962d2449d25b6db37cc41cdaace442683e11945b6f581e73941c3083cd4eecfafc938840459cd8c571dae7774ee687_pcm_f32le_16000.bin"
+      )
+      |> File.read!()
+      |> Nx.from_binary(:f32)
+
+    # Compute the expected value with a separate pass of the model over
+    # the whole sequence
+
+    %{language_to_token_id: %{"en" => language_id}, task_to_token_id: %{transcribe: task_id}} =
+      generation_config.extra_config
+
+    prefix = [
+      generation_config.decoder_start_token_id,
+      language_id,
+      task_id,
+      generation_config.extra_config.no_timestamps_token_id
+    ]
+
+    tokenizer = Bumblebee.configure(tokenizer, add_special_tokens: false)
+
+    text_ids =
+      Bumblebee.apply_tokenizer(tokenizer, " Tower of strength.")["input_ids"]
+      |> Nx.to_flat_list()
+
+    inputs =
+      featurizer
+      |> Bumblebee.apply_featurizer(audio)
+      |> Map.put("decoder_input_ids", Nx.tensor([prefix ++ text_ids]))
+
+    logits = Axon.predict(model_info.model, model_info.params, inputs, compiler: EXLA).logits[0]
+
+    # Suppressed tokens are never generated
+    suppressed? =
+      Nx.iota({1, Nx.axis_size(logits, -1), 1})
+      |> Nx.equal(Nx.tensor(generation_config.suppressed_token_ids))
+      |> Nx.any(axes: [-1])
+      |> Nx.broadcast(logits)
+
+    logits = Nx.select(suppressed?, Nx.Constants.neg_infinity(), logits)
+
+    log_probs = Axon.Activations.log_softmax(logits, axis: -1)
+
+    expected =
+      text_ids
+      |> Enum.with_index(length(prefix) - 1)
+      |> Enum.map(fn {token_id, idx} -> Nx.to_number(log_probs[idx][token_id]) end)
+      |> then(&(Enum.sum(&1) / length(&1)))
+
+    assert %{chunks: [%{text: " Tower of strength.", avg_log_prob: avg_log_prob}]} =
+             Nx.Serving.run(serving, audio)
+
+    assert_in_delta avg_log_prob, expected, 1.0e-3
   end
 
   test "supports compilation", ctx do
@@ -82,7 +157,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisperTest do
       |> File.read!()
       |> Nx.from_binary(:f32)
 
-    assert Nx.Serving.run(serving, audio) == %{
+    assert drop_avg_log_prob(Nx.Serving.run(serving, audio)) == %{
              chunks: [
                %{
                  text: " Tower of strength.",
@@ -117,7 +192,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisperTest do
       |> File.read!()
       |> Nx.from_binary(:f32)
 
-    assert Nx.Serving.run(serving, audio) == %{
+    assert drop_avg_log_prob(Nx.Serving.run(serving, audio)) == %{
              chunks: [
                %{
                  text:
@@ -161,7 +236,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisperTest do
       |> binary_chunk_every(16000 * 4)
       |> Enum.map(&Nx.from_binary(&1, :f32))
 
-    assert Nx.Serving.run(serving, audio) == %{
+    assert drop_avg_log_prob(Nx.Serving.run(serving, audio)) == %{
              chunks: [
                %{
                  text:
@@ -204,7 +279,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisperTest do
       |> File.read!()
       |> Nx.from_binary(:f32)
 
-    assert Nx.Serving.run(serving, audio) == %{
+    assert drop_avg_log_prob(Nx.Serving.run(serving, audio)) == %{
              chunks: [
                %{
                  text:
@@ -276,7 +351,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisperTest do
 
     stream = Nx.Serving.run(serving, audio)
 
-    assert Enum.to_list(stream) == [
+    assert drop_avg_log_prob(Enum.to_list(stream)) == [
              %{
                text:
                  " An awakening from the book of Irish poetry part 1, read for LibriVox.org by Sonja. An awakening by Alice Pirlong. O spring will wake in the heart of me with the rapture of blown violets, when the green bud quickens on every tree to spring will wake in the heart of me, and queues of honey",
@@ -320,7 +395,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisperTest do
 
     stream = Nx.Serving.run(serving, audio)
 
-    assert Enum.to_list(stream) == [
+    assert drop_avg_log_prob(Enum.to_list(stream)) == [
              %{
                text:
                  " An awakening from the book of Irish poetry part 1, read for LibriVox.org by Sonia.",
@@ -361,6 +436,17 @@ defmodule Bumblebee.Audio.SpeechToTextWhisperTest do
                end_timestamp_seconds: 40.72
              }
            ]
+  end
+
+  # The exact value depends on the hardware
+  defp drop_avg_log_prob(%{chunks: chunks}), do: %{chunks: drop_avg_log_prob(chunks)}
+
+  defp drop_avg_log_prob(chunks) do
+    for chunk <- chunks do
+      {avg_log_prob, chunk} = Map.pop!(chunk, :avg_log_prob)
+      assert avg_log_prob < 0
+      chunk
+    end
   end
 
   defp binary_chunk_every(binary, size), do: binary_chunk_every(binary, size, [])

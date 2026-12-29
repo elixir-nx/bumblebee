@@ -65,8 +65,8 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
     generate_fun = fn params, {inputs, seed} ->
       inputs = Bumblebee.Featurizer.process_batch(featurizer, inputs)
       inputs = Map.put(inputs, "seed", seed)
-      %{token_ids: token_ids} = generate_fun.(params, inputs)
-      token_ids
+      %{token_ids: token_ids, log_prob: log_prob} = generate_fun.(params, inputs)
+      {token_ids, log_prob}
     end
 
     Nx.Serving.new(
@@ -230,7 +230,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
         []
       end
 
-    opts = [logits_processors: logits_processors]
+    opts = [logits_processors: logits_processors, output_log_probs: :processed]
 
     {opts, generation_config}
   end
@@ -359,7 +359,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
 
   defp add_postprocessing(serving, false, spec, featurizer, tokenizer, options) do
     Nx.Serving.client_postprocessing(serving, fn {outputs, _metadata}, {} ->
-      outputs = Nx.to_list(outputs)
+      outputs = output_sequences(outputs)
       state = decode_chunk_outputs_init(spec, featurizer, tokenizer)
       {chunks, state} = decode_chunk_outputs_update(state, outputs, tokenizer, options)
       {final_chunks, _state} = decode_chunk_outputs_finish(state, tokenizer, options)
@@ -378,7 +378,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
           decode_chunk_outputs_init(spec, featurizer, tokenizer)
         end,
         fn {:batch, outputs, _metadata}, state ->
-          outputs = Nx.to_list(outputs)
+          outputs = output_sequences(outputs)
           decode_chunk_outputs_update(state, outputs, tokenizer, options)
         end,
         fn state ->
@@ -387,6 +387,12 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
         fn _ -> :ok end
       )
     end)
+  end
+
+  # Returns a list of sequences, where each sequence is a list of
+  # {token_id, log_prob} tuples
+  defp output_sequences({token_ids, log_prob}) do
+    Enum.zip_with(Nx.to_list(token_ids), Nx.to_list(log_prob), &Enum.zip/2)
   end
 
   # We generalize the decoding into multiple steps, where we feed a
@@ -509,7 +515,8 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
 
         sequence
         |> Enum.reverse()
-        |> Enum.reduce_while({nil, nil}, fn token_id, {last_timestamp, right_context_end_time} ->
+        |> Enum.reduce_while({nil, nil}, fn {token_id, _log_prob},
+                                            {last_timestamp, right_context_end_time} ->
           if token_id >= timestamp_begin_id do
             right_context_end_time = right_context_end_time || token_id
 
@@ -533,7 +540,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
       end
 
     state =
-      Enum.reduce(sequence, state, fn token_id, state ->
+      Enum.reduce(sequence, state, fn {token_id, log_prob}, state ->
         if token_id >= timestamp_begin_id do
           time = (token_id - timestamp_begin_id) * time_precision + time_offset
           time = Float.round(time, 2)
@@ -567,7 +574,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
             # Skip special tokens
             state
           else
-            %{state | current_sequence: [token_id | state.current_sequence]}
+            %{state | current_sequence: [{token_id, log_prob} | state.current_sequence]}
           end
         end
       end)
@@ -601,26 +608,30 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
   defp finish_chunk(state, tokenizer, %{timestamps?: timestamps?}) do
     sequences = Enum.reverse(state.previous_sequences)
 
-    {token_ids, rest_token_ids} = merge_overlapping_sequences(sequences)
+    {tokens, rest_tokens} = merge_overlapping_sequences(sequences)
 
     # With timestamps we always finish chunks outside of context parts,
     # so we know the subsequent sequence is not going to overlap with
     # the chunk. Without timestamps we always need to keep the last
     # sequence for the next merge
-    {chunk_token_ids, previous_sequences} =
-      if timestamps? or rest_token_ids == [] do
-        {token_ids ++ rest_token_ids, []}
+    {chunk_tokens, previous_sequences} =
+      if timestamps? or rest_tokens == [] do
+        {tokens ++ rest_tokens, []}
       else
-        {token_ids, [rest_token_ids]}
+        {tokens, [rest_tokens]}
       end
 
-    text = Bumblebee.Tokenizer.decode(tokenizer, chunk_token_ids)
+    {token_ids, log_probs} = Enum.unzip(chunk_tokens)
+
+    text = Bumblebee.Tokenizer.decode(tokenizer, token_ids)
+    avg_log_prob = Enum.sum(log_probs) / length(log_probs)
 
     state =
       update_in(state.chunk, fn chunk ->
         %{
           chunk
           | text: text,
+            avg_log_prob: avg_log_prob,
             # We ignore timestamps in right chunk context, however once
             # we get to the last chunk, the right context is no longer
             # applicable, so we use the final end timestamp from the
@@ -637,7 +648,9 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
     }
   end
 
-  defp empty_chunk(), do: %{start_timestamp_seconds: nil, end_timestamp_seconds: nil, text: nil}
+  defp empty_chunk() do
+    %{start_timestamp_seconds: nil, end_timestamp_seconds: nil, text: nil, avg_log_prob: nil}
+  end
 
   defp merge_overlapping_sequences([sequence]), do: {sequence, []}
 
@@ -660,17 +673,16 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
     # above, we would use the second alignment, taking `abc` from the
     # left sequence and `de` from the right one.
 
-    # We use binary backend so we are not blocked by the serving computation,
-    # in this case we do simple operations with small data so it is fine
-    sequences = Enum.map(sequences, &Nx.tensor(&1, backend: Nx.BinaryBackend))
-
     {[left_sequence], right_sequences} = Enum.split(sequences, 1)
 
     {acc, left_sequence} =
       for right_sequence <- right_sequences, reduce: {[], left_sequence} do
         {acc, left_sequence} ->
-          left_length = Nx.size(left_sequence)
-          right_length = Nx.size(right_sequence)
+          left_token_ids = token_ids_tensor(left_sequence)
+          right_token_ids = token_ids_tensor(right_sequence)
+
+          left_length = Nx.size(left_token_ids)
+          right_length = Nx.size(right_token_ids)
 
           {_max_match_score, overlap_indices} =
             for i <- 1..(left_length + right_length - 1),
@@ -678,11 +690,11 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
               {max_match_score, overlap_indices} ->
                 left_start = max(0, left_length - i)
                 left_stop = min(left_length, left_length + right_length - i)
-                left_overlap = left_sequence[left_start..(left_stop - 1)]
+                left_overlap = left_token_ids[left_start..(left_stop - 1)]
 
                 right_start = max(0, i - left_length)
                 right_stop = min(right_length, i)
-                right_overlap = right_sequence[right_start..(right_stop - 1)]
+                right_overlap = right_token_ids[right_start..(right_stop - 1)]
 
                 num_matches = Nx.equal(left_overlap, right_overlap) |> Nx.sum() |> Nx.to_number()
 
@@ -702,16 +714,19 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
           {left_start, left_stop, right_start, right_stop} = overlap_indices
           left_mid = div(left_stop + left_start, 2)
           right_mid = div(right_stop + right_start, 2)
-          {[left_sequence[0..(left_mid - 1)] | acc], right_sequence[right_mid..-1//1]}
+          {[Enum.take(left_sequence, left_mid) | acc], Enum.drop(right_sequence, right_mid)}
       end
 
-    merged_sequence =
-      Enum.reduce(acc, [], fn sequence, acc ->
-        Nx.to_flat_list(sequence) ++ acc
-      end)
+    merged_sequence = acc |> Enum.reverse() |> Enum.concat()
 
-    rest = Nx.to_flat_list(left_sequence)
+    {merged_sequence, left_sequence}
+  end
 
-    {merged_sequence, rest}
+  # We use binary backend so we are not blocked by the serving computation,
+  # in this case we do simple operations with small data so it is fine
+  defp token_ids_tensor(sequence) do
+    sequence
+    |> Enum.map(fn {token_id, _log_prob} -> token_id end)
+    |> Nx.tensor(backend: Nx.BinaryBackend)
   end
 end
