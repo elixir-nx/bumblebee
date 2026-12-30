@@ -29,9 +29,10 @@ defmodule Bumblebee.Audio do
           chunks: list(speech_to_text_whisper_chunk())
         }
   @type speech_to_text_whisper_chunk :: %{
-          text: String.t(),
-          start_timestamp_seconds: number() | nil,
-          end_timestamp_seconds: number() | nil
+          :text => String.t(),
+          :start_timestamp_seconds => number() | nil,
+          :end_timestamp_seconds => number() | nil,
+          optional(:avg_log_prob) => float()
         }
 
   @doc """
@@ -84,6 +85,15 @@ defmodule Bumblebee.Audio do
       annotated segment becomes an output chunk. Currently the only
       supported value is `:segments`, the length of each segment is up
       to the model
+
+    * `:output_avg_log_prob` - when `true`, each chunk includes `:avg_log_prob`,
+      the average log probability of the text tokens in that chunk.
+      Bumblebee uses the probabilities after applying the logits processors
+      and counts overlapping text only once. Defaults to `false`
+
+      Bumblebee excludes timestamp and end-of-sequence tokens from the
+      average. OpenAI Whisper includes these tokens and assigns the same
+      score to all segments decoded from the same audio window.
 
     * `:compile` - compiles all computations for predefined input shapes
       during serving initialization. Should be a keyword list with the

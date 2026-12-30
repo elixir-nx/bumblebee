@@ -29,12 +29,17 @@ defmodule Bumblebee.Audio.SpeechToTextWhisperTest do
       generation_config: generation_config
     } = ctx
 
+    # Use a regular token for padding so leaked padding would change the text.
+    generation_config = Bumblebee.configure(generation_config, pad_token_id: 123)
+
     serving =
       Bumblebee.Audio.speech_to_text_whisper(
         model_info,
         featurizer,
         tokenizer,
         generation_config,
+        language: "en",
+        output_avg_log_prob: true,
         defn_options: [compiler: EXLA]
       )
 
@@ -46,15 +51,18 @@ defmodule Bumblebee.Audio.SpeechToTextWhisperTest do
       |> File.read!()
       |> Nx.from_binary(:f32)
 
-    assert Nx.Serving.run(serving, audio) == %{
+    assert %{
              chunks: [
                %{
                  text: " Tower of strength.",
                  start_timestamp_seconds: nil,
-                 end_timestamp_seconds: nil
+                 end_timestamp_seconds: nil,
+                 avg_log_prob: avg_log_prob
                }
              ]
-           }
+           } = Nx.Serving.run(serving, audio)
+
+    assert_in_delta avg_log_prob, -0.3310, 1.0e-3
   end
 
   test "supports compilation", ctx do
