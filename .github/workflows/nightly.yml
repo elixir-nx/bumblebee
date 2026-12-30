@@ -11,6 +11,9 @@ jobs:
     name: Test all
     runs-on: ubuntu-latest
     env:
+      # GCC cannot compile the XLA 0.11 headers.
+      CC: clang
+      CXX: clang++
       MIX_ENV: test
       XLA_CACHE_DIR: ${{ github.workspace }}/cache/xla
       LIBTORCH_DIR: ${{ github.workspace }}/cache/libtorch

@@ -19,9 +19,12 @@ jobs:
             lint: true
             slow: true
           - pair:
-              elixir: "1.15.8"
+              elixir: "1.17.3"
               otp: "26.2.5"
     env:
+      # GCC cannot compile the XLA 0.11 headers.
+      CC: clang
+      CXX: clang++
       MIX_ENV: test
       XLA_CACHE_DIR: ${{ github.workspace }}/cache/xla
       LIBTORCH_DIR: ${{ github.workspace }}/cache/torch
