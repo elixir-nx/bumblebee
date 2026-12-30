@@ -29,10 +29,10 @@ defmodule Bumblebee.Audio do
           chunks: list(speech_to_text_whisper_chunk())
         }
   @type speech_to_text_whisper_chunk :: %{
-          text: String.t(),
-          start_timestamp_seconds: number() | nil,
-          end_timestamp_seconds: number() | nil,
-          avg_log_prob: float()
+          :text => String.t(),
+          :start_timestamp_seconds => number() | nil,
+          :end_timestamp_seconds => number() | nil,
+          optional(:avg_log_prob) => float()
         }
 
   @doc """
@@ -44,11 +44,6 @@ defmodule Bumblebee.Audio do
   This serving always accepts a single input. A list of tensors is
   interpreted as continuous chunks. To transcribe multiple inputs
   concurrently use `Nx.Serving.batched_run/2`.
-
-  Each chunk includes `:avg_log_prob`, the average log probability of
-  the tokens in its text, after applying the logits processors. You can
-  use it to find chunks that the model is less confident about, since
-  those have a lower value.
 
   ## Options
 
@@ -90,6 +85,15 @@ defmodule Bumblebee.Audio do
       annotated segment becomes an output chunk. Currently the only
       supported value is `:segments`, the length of each segment is up
       to the model
+
+    * `:output_avg_log_prob` - when `true`, each chunk includes `:avg_log_prob`,
+      the average log probability of the text tokens in that chunk.
+      Bumblebee uses the probabilities after applying the logits processors
+      and counts overlapping text only once. Defaults to `false`
+
+      Bumblebee excludes timestamp and end-of-sequence tokens from the
+      average. OpenAI Whisper includes these tokens and assigns the same
+      score to all segments decoded from the same audio window.
 
     * `:compile` - compiles all computations for predefined input shapes
       during serving initialization. Should be a keyword list with the
@@ -136,8 +140,7 @@ defmodule Bumblebee.Audio do
       #=>     %{
       #=>       text: " There is a cat outside the window.",
       #=>       start_timestamp_seconds: nil,
-      #=>       end_timestamp_seconds: nil,
-      #=>       avg_log_prob: -0.047
+      #=>       end_timestamp_seconds: nil
       #=>     }
       #=>   ]
       #=> }
@@ -160,20 +163,17 @@ defmodule Bumblebee.Audio do
       #=>     %{
       #=>       text: " Such an eight of colored stars, versions of fifty isiatic love poems by Edward Powis-Mathers.",
       #=>       start_timestamp_seconds: 0.0,
-      #=>       end_timestamp_seconds: 7.0,
-      #=>       avg_log_prob: ...
+      #=>       end_timestamp_seconds: 7.0
       #=>     },
       #=>     %{
       #=>       text: " This the revocs recording is in the public domain. Doubt. From the Japanese of Hori-Kawa,",
       #=>       start_timestamp_seconds: 7.0,
-      #=>       end_timestamp_seconds: 14.0,
-      #=>       avg_log_prob: ...
+      #=>       end_timestamp_seconds: 14.0
       #=>     },
       #=>     %{
       #=>       text: " will he be true to me that I do not know. But since the dawn, I have had as much disorder in my thoughts as in my black hair, and of doubt.",
       #=>       start_timestamp_seconds: 14.0,
-      #=>       end_timestamp_seconds: 27.0,
-      #=>       avg_log_prob: ...
+      #=>       end_timestamp_seconds: 27.0
       #=>     }
       #=>   ]
       #=> }

@@ -23,6 +23,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
         defn_options: [],
         preallocate_params: false,
         task: :transcribe,
+        output_avg_log_prob: false,
         stream: false
       ])
 
@@ -54,6 +55,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
 
     options = %{
       timestamps?: timestamps?,
+      output_avg_log_prob?: opts[:output_avg_log_prob],
       sampling_rate: sampling_rate,
       chunk_num_seconds: chunk_num_seconds,
       context_num_seconds: context_num_seconds
@@ -65,8 +67,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
     generate_fun = fn params, {inputs, seed} ->
       inputs = Bumblebee.Featurizer.process_batch(featurizer, inputs)
       inputs = Map.put(inputs, "seed", seed)
-      %{token_ids: token_ids, log_prob: log_prob} = generate_fun.(params, inputs)
-      {token_ids, log_prob}
+      generate_fun.(params, inputs)
     end
 
     Nx.Serving.new(
@@ -230,7 +231,8 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
         []
       end
 
-    opts = [logits_processors: logits_processors, output_log_probs: :processed]
+    output_log_probs = if opts[:output_avg_log_prob], do: :processed
+    opts = [logits_processors: logits_processors, output_log_probs: output_log_probs]
 
     {opts, generation_config}
   end
@@ -391,8 +393,17 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
 
   # Returns a list of sequences, where each sequence is a list of
   # {token_id, log_prob} tuples
-  defp output_sequences({token_ids, log_prob}) do
-    Enum.zip_with(Nx.to_list(token_ids), Nx.to_list(log_prob), &Enum.zip/2)
+  defp output_sequences(%{token_ids: token_ids, length: length} = output) do
+    # Discard padding because log probabilities past the generated length are unspecified.
+    token_ids = Enum.zip_with(Nx.to_list(token_ids), Nx.to_flat_list(length), &Enum.take/2)
+
+    if log_prob = output[:log_prob] do
+      Enum.zip_with(token_ids, Nx.to_list(log_prob), &Enum.zip/2)
+    else
+      for sequence <- token_ids do
+        for token_id <- sequence, do: {token_id, nil}
+      end
+    end
   end
 
   # We generalize the decoding into multiple steps, where we feed a
@@ -605,7 +616,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
     %{state | chunk: empty_chunk()}
   end
 
-  defp finish_chunk(state, tokenizer, %{timestamps?: timestamps?}) do
+  defp finish_chunk(state, tokenizer, options) do
     sequences = Enum.reverse(state.previous_sequences)
 
     {tokens, rest_tokens} = merge_overlapping_sequences(sequences)
@@ -615,7 +626,7 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
     # the chunk. Without timestamps we always need to keep the last
     # sequence for the next merge
     {chunk_tokens, previous_sequences} =
-      if timestamps? or rest_tokens == [] do
+      if options.timestamps? or rest_tokens == [] do
         {tokens ++ rest_tokens, []}
       else
         {tokens, [rest_tokens]}
@@ -623,34 +634,32 @@ defmodule Bumblebee.Audio.SpeechToTextWhisper do
 
     {token_ids, log_probs} = Enum.unzip(chunk_tokens)
 
-    text = Bumblebee.Tokenizer.decode(tokenizer, token_ids)
-    avg_log_prob = Enum.sum(log_probs) / length(log_probs)
+    chunk = %{
+      state.chunk
+      | text: Bumblebee.Tokenizer.decode(tokenizer, token_ids),
+        # We ignore timestamps in right chunk context, however once
+        # we get to the last chunk, the right context is no longer
+        # applicable, so we use the final end timestamp from the
+        # last right context
+        end_timestamp_seconds: state.chunk.end_timestamp_seconds || state.right_context_end_time
+    }
 
-    state =
-      update_in(state.chunk, fn chunk ->
-        %{
-          chunk
-          | text: text,
-            avg_log_prob: avg_log_prob,
-            # We ignore timestamps in right chunk context, however once
-            # we get to the last chunk, the right context is no longer
-            # applicable, so we use the final end timestamp from the
-            # last right context
-            end_timestamp_seconds: chunk.end_timestamp_seconds || state.right_context_end_time
-        }
-      end)
+    chunk =
+      if options.output_avg_log_prob? do
+        Map.put(chunk, :avg_log_prob, Enum.sum(log_probs) / length(log_probs))
+      else
+        chunk
+      end
 
     %{
       state
       | previous_sequences: previous_sequences,
-        chunks: [state.chunk | state.chunks],
+        chunks: [chunk | state.chunks],
         chunk: empty_chunk()
     }
   end
 
-  defp empty_chunk() do
-    %{start_timestamp_seconds: nil, end_timestamp_seconds: nil, text: nil, avg_log_prob: nil}
-  end
+  defp empty_chunk(), do: %{start_timestamp_seconds: nil, end_timestamp_seconds: nil, text: nil}
 
   defp merge_overlapping_sequences([sequence]), do: {sequence, []}
 
